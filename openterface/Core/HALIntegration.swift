@@ -99,6 +99,12 @@ class HALIntegrationManager {
     private var isInitialized: Bool = false
     private var periodicUpdateTimer: DispatchSourceTimer?
     private let timerQueue = DispatchQueue(label: "hardware-monitor", qos: .utility)
+    /// Dedicated queue for control-chipset redetection retries: opening the CH32V208
+    /// serial port can block for a few seconds while the USB serial node enumerates,
+    /// and running that on `timerQueue` would stall video health checks / watchdog.
+    private let controlRetryQueue = DispatchQueue(label: "hardware-monitor.control-retry", qos: .utility)
+    private let controlRetryLock = NSLock()
+    private var isControlRetryInFlight: Bool = false
     /// Prevents flooding the user with repeated "unsupported input fps" tips for the same session.
     private var hasWarnedAboutUnsupportedFps: Bool = false
     
@@ -607,6 +613,28 @@ class HALIntegrationManager {
         logger.log(content: "⏹️ Periodic HAL updates stopped")
     }
     
+    /// Runs the periodic control-chipset redetection on its own queue so a blocking
+    /// CH32V208 serial open does not starve the shared HAL timer queue.
+    private func retryControlChipsetDetectionIfNeeded() {
+        controlRetryLock.lock()
+        if isControlRetryInFlight {
+            controlRetryLock.unlock()
+            return
+        }
+        isControlRetryInFlight = true
+        controlRetryLock.unlock()
+
+        controlRetryQueue.async { [weak self] in
+            guard let self = self else { return }
+            defer {
+                self.controlRetryLock.lock()
+                self.isControlRetryInFlight = false
+                self.controlRetryLock.unlock()
+            }
+            self.hal.detectAndInitializeControlChipset()
+        }
+    }
+
     private func performPeriodicHALUpdate() {
         // Perform periodic hardware status updates
         guard isInitialized else { return }
@@ -614,7 +642,12 @@ class HALIntegrationManager {
         // Retry control chipset detection if it failed initially (e.g. USB device not ready at startup).
         // Only retry when no control chipset was found and no CH9329 was detected.
         if hal.getCurrentControlChipset() == nil && AppStatus.controlChipsetType == .unknown {
-            hal.detectAndInitializeControlChipset()
+            retryControlChipsetDetectionIfNeeded()
+        }
+
+        // Check video session health (watchdog for zombie sessions)
+        if let videoManager = DependencyContainer.shared.resolve(VideoManagerProtocol.self) as? VideoManager {
+            videoManager.checkVideoSessionHealth()
         }
 
         // Get chipsets once at the start

@@ -54,6 +54,8 @@ protocol VideoManagerProtocol: AnyObject {
     func prepareVideo()
     func startVideoSession()
     func stopVideoSession()
+    func restartVideoSession()
+    func tearDownSessionForFirmware()
     func setupSession()
     func addInput(_ input: AVCaptureInput)
     func matchesLocalID(_ uniqueID: String, _ locationID: String) -> Bool
@@ -256,8 +258,8 @@ protocol HostManagerProtocol: AnyObject {
     func handleHostEvents()
     func cleanupHostIntegration()
     func handleKeyboardEvent(keyCode: UInt16, modifierFlags: NSEvent.ModifierFlags, isKeyDown: Bool)
-    func handleRelativeMouseAction(dx: Int, dy: Int, mouseEvent: UInt8, wheelMovement: Int, dragged: Bool)
-    func handleAbsoluteMouseAction(x: Int, y: Int, mouseEvent: UInt8, wheelMovement: Int)
+    func handleRelativeMouseAction(dx: Int, dy: Int, mouseEvent: UInt8, wheelMovement: Int, horizontalPan: Int, dragged: Bool)
+    func handleAbsoluteMouseAction(x: Int, y: Int, mouseEvent: UInt8, wheelMovement: Int, horizontalPan: Int)
     func moveToAppCenter()
 }
 

@@ -56,13 +56,40 @@ struct SerialProtocolCommands {
     // MARK: - Mouse Commands
     
     struct Mouse {
-        /// Mouse absolute positioning command prefix
+        /// Mouse absolute positioning command prefix (legacy frame, data[0] = 0x02)
         /// CMD: 0x04, LEN: 0x07, Report ID: 0x02
         static let ABSOLUTE_PREFIX: [UInt8] = [0x57, 0xAB, 0x00, 0x04, 0x07, 0x02]
         
-        /// Mouse relative movement command prefix  
+        /// Mouse relative movement command prefix (legacy frame, data[0] = 0x01)
         /// CMD: 0x05, LEN: 0x05, Report ID: 0x01
         static let RELATIVE_PREFIX: [UInt8] = [0x57, 0xAB, 0x00, 0x05, 0x05, 0x01]
+
+        // MARK: Mouse extension (mirrors Rust core `build_mouse_*_ext`)
+
+        /// Mouse command header without the first payload byte: [HEAD, ADDR, CMD, LEN].
+        /// The extended frame replaces the legacy mode byte in data[0] with AC Pan (int8).
+        static let ABSOLUTE_HEADER: [UInt8] = [0x57, 0xAB, 0x00, 0x04, 0x07]
+        static let RELATIVE_HEADER: [UInt8] = [0x57, 0xAB, 0x00, 0x05, 0x05]
+
+        /// Legacy data[0] mode bytes (used only when firmware lacks `CAP_MOUSE_EXT`).
+        static let ABSOLUTE_MODE: UInt8 = 0x02
+        static let RELATIVE_MODE: UInt8 = 0x01
+
+        /// Button bitmap carried in data[1].
+        static let BUTTON_LEFT: UInt8 = 0x01
+        static let BUTTON_RIGHT: UInt8 = 0x02
+        static let BUTTON_MIDDLE: UInt8 = 0x04
+        /// Button 4 / Back (mouse extension only).
+        static let BUTTON_BACK: UInt8 = 0x08
+        /// Button 5 / Forward (mouse extension only).
+        static let BUTTON_FORWARD: UInt8 = 0x10
+        /// Button bits accepted by legacy frames / extended frames.
+        static let BUTTON_MASK_LEGACY: UInt8 = 0x07
+        static let BUTTON_MASK_EXTENDED: UInt8 = 0x1F
+
+        /// GET_INFO reply payload data[4] capability bit0: extended mouse frames
+        /// (Button 4/5 + AC Pan). Legacy firmware and stock CH9329 report 0.
+        static let CAP_MOUSE_EXT: UInt8 = 0x01
     }
     
     // MARK: - Device Information Commands
@@ -77,6 +104,19 @@ struct SerialProtocolCommands {
         /// CMD: 0x08, LEN: 0x00 (no data)
         /// Response: 0x88 with baudrate, mode, and other configuration parameters
         static let GET_PARA_CFG: [UInt8] = [0x57, 0xAB, 0x00, 0x08, 0x00]
+
+        /// Capability bitmap from a GET_INFO (0x81) response frame.
+        /// Frame layout: [0x57, 0xAB, 0x00, 0x81, 0x08, d0..d7, checksum].
+        /// `d4` (frame index 9) is the capability bitmap; short/legacy replies yield 0.
+        static func capabilities(fromHidInfoResponse data: Data) -> UInt8 {
+            guard data.count > 9 else { return 0 }
+            return data[9]
+        }
+
+        /// True when a GET_INFO (0x81) response advertises the mouse extension.
+        static func mouseExtensionSupported(fromHidInfoResponse data: Data) -> Bool {
+            return (capabilities(fromHidInfoResponse: data) & Mouse.CAP_MOUSE_EXT) != 0
+        }
     }
     
     // MARK: - Device Configuration Commands

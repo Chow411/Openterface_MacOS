@@ -42,7 +42,7 @@ class HostManager: ObservableObject, HostManagerProtocol {
         }
     }
 
-    func handleRelativeMouseAction(dx: Int, dy: Int, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00, dragged:Bool = false) {
+    func handleRelativeMouseAction(dx: Int, dy: Int, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00, horizontalPan: Int = 0, dragged:Bool = false) {
         if isProgrammaticMouseMove {
             return
         }
@@ -51,15 +51,17 @@ class HostManager: ObservableObject, HostManagerProtocol {
                                     dy: Int(dy),
                                     mouseEvent: mouseEvent,
                                     wheelMovement: scrollWheelEventDeltaMapping(delta: wheelMovement),
+                                    horizontalPan: horizontalPan,
                                     dragged: dragged)
 
     }
 
-    func handleAbsoluteMouseAction(x: Int, y: Int, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00) {
+    func handleAbsoluteMouseAction(x: Int, y: Int, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00, horizontalPan: Int = 0) {
         mm.handleAbsoluteMouseAction(x: Int(x),
                                     y: Int(y),
                                     mouseEvent: mouseEvent,
-                                    wheelMovement: wheelMovement)
+                                    wheelMovement: wheelMovement,
+                                    horizontalPan: horizontalPan)
     }
 
     func moveToAppCenter(){

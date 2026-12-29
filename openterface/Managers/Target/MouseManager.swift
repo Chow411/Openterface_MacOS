@@ -31,6 +31,8 @@ struct MouseEventQueueItem {
     let deltaY: Int
     let mouseEvent: UInt8
     let wheelMovement: Int
+    /// AC Pan lines for the extended mouse frame (positive = pan right).
+    var horizontalPan: Int = 0
     let isDragged: Bool
     let timestamp: TimeInterval
     let isAbsolute: Bool
@@ -88,6 +90,13 @@ class MouseManager: MouseManagerProtocol {
     private var overflowAccumulatedDeltaX = 0
     private var overflowAccumulatedDeltaY = 0
     private var adaptiveAccumulationEnabled = false
+
+    // Horizontal pan line accumulator for the extended mouse frame (AC Pan).
+    private var panAccumulator = ScrollPanAccumulator()
+    private let panAccumulatorLock = NSLock()
+
+    // Button bitmap held in relativeHID mode; accessed on hidEventQueue.
+    private var hidButtonMask: UInt8 = 0
     
     // IOKit HID Manager properties
     private var hidManager: IOHIDManager?
@@ -118,7 +127,7 @@ class MouseManager: MouseManagerProtocol {
     // MARK: - Mouse Event Queue Management
     
     /// Public method to enqueue absolute mouse events (called from UI layers)
-    func enqueueAbsoluteMouseEvent(x: Int, y: Int, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00) {
+    func enqueueAbsoluteMouseEvent(x: Int, y: Int, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00, horizontalPan: Int = 0) {
         // Skip mouse events if in keyboard only mode
         if UserSettings.shared.controlMode == .keyboardOnly {
             return
@@ -129,6 +138,7 @@ class MouseManager: MouseManagerProtocol {
             deltaY: 0,
             mouseEvent: mouseEvent,
             wheelMovement: wheelMovement,
+            horizontalPan: horizontalPan,
             isDragged: false,
             timestamp: CACurrentMediaTime(),
             isAbsolute: true,
@@ -139,7 +149,7 @@ class MouseManager: MouseManagerProtocol {
     }
     
     /// Public method to enqueue relative mouse events
-    func enqueueRelativeMouseEvent(dx: Int, dy: Int, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00, isDragged: Bool = false) {
+    func enqueueRelativeMouseEvent(dx: Int, dy: Int, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00, horizontalPan: Int = 0, isDragged: Bool = false) {
         // Skip mouse events if in keyboard only mode
         if UserSettings.shared.controlMode == .keyboardOnly {
             return
@@ -150,6 +160,7 @@ class MouseManager: MouseManagerProtocol {
             deltaY: dy,
             mouseEvent: mouseEvent,
             wheelMovement: wheelMovement,
+            horizontalPan: horizontalPan,
             isDragged: isDragged,
             timestamp: CACurrentMediaTime(),
             isAbsolute: false,
@@ -157,6 +168,22 @@ class MouseManager: MouseManagerProtocol {
             absoluteY: nil
         )
         enqueueMouseEvent(queueItem)
+    }
+
+    /// Converts one horizontal scroll delta into AC Pan lines (positive = pan right).
+    /// Precise devices (trackpad / Magic Mouse) accumulate points between events.
+    func horizontalPanLines(deltaX: CGFloat, hasPreciseDeltas: Bool, phase: NSEvent.Phase = []) -> Int {
+        panAccumulatorLock.lock()
+        defer { panAccumulatorLock.unlock() }
+        let isEnded = phase.contains(.ended) || phase.contains(.cancelled)
+        return panAccumulator.consume(deltaX: deltaX, precise: hasPreciseDeltas, isEnded: isEnded)
+    }
+
+    /// Drops any pending fractional horizontal scroll (focus loss / mode switch).
+    func resetHorizontalPanAccumulator() {
+        panAccumulatorLock.lock()
+        panAccumulator.reset()
+        panAccumulatorLock.unlock()
     }
     
     /// Public method to enqueue mouse events (called from UI or other managers)
@@ -308,7 +335,7 @@ class MouseManager: MouseManagerProtocol {
             var actionEvents: [MouseEventQueueItem] = []
             
             for event in relativeEvents {
-                if event.mouseEvent == 0x00 && event.wheelMovement == 0 {
+                if event.mouseEvent == 0x00 && event.wheelMovement == 0 && event.horizontalPan == 0 {
                     pureMovements.append(event)
                 } else {
                     actionEvents.append(event)
@@ -386,8 +413,8 @@ class MouseManager: MouseManagerProtocol {
             let excessCount = totalEvents - maxQueueSize
             
             // Separate action and movement events one more time
-            let movements = relativeEvents.filter { $0.mouseEvent == 0x00 && $0.wheelMovement == 0 }
-            let actions = relativeEvents.filter { $0.mouseEvent != 0x00 || $0.wheelMovement != 0 }
+            let movements = relativeEvents.filter { $0.mouseEvent == 0x00 && $0.wheelMovement == 0 && $0.horizontalPan == 0 }
+            let actions = relativeEvents.filter { $0.mouseEvent != 0x00 || $0.wheelMovement != 0 || $0.horizontalPan != 0 }
             
             if movements.count > excessCount {
                 // Drop oldest movements but preserve their deltas in overflow buffer
@@ -487,7 +514,8 @@ class MouseManager: MouseManagerProtocol {
                         x: event.absoluteX ?? 0,
                         y: event.absoluteY ?? 0,
                         mouseEvent: event.mouseEvent,
-                        wheelMovement: event.wheelMovement
+                        wheelMovement: event.wheelMovement,
+                        horizontalPan: event.horizontalPan
                     )
                 } else {
                     // Relative mode handling - distinguish between HID and Events mode
@@ -498,7 +526,8 @@ class MouseManager: MouseManagerProtocol {
                             dx: event.deltaX,
                             dy: event.deltaY,
                             mouseEvent: event.mouseEvent,
-                            wheelMovement: event.wheelMovement
+                            wheelMovement: event.wheelMovement,
+                            horizontalPan: event.horizontalPan
                         )
                     } else {
                         self.handleRelativeMouseActionEvents(
@@ -506,6 +535,7 @@ class MouseManager: MouseManagerProtocol {
                             dy: event.deltaY,
                             mouseEvent: event.mouseEvent,
                             wheelMovement: event.wheelMovement,
+                            horizontalPan: event.horizontalPan,
                             dragged: event.isDragged
                         )
                     }
@@ -619,18 +649,18 @@ class MouseManager: MouseManagerProtocol {
         hidEventQueue.async { [weak self] in
             guard let self = self else { return }
             
-            // Handle mouse movement (X and Y axes)
+            // Handle mouse movement (X and Y axes), wheel and AC Pan
             if usagePage == kHIDPage_GenericDesktop {
                 if usage == kHIDUsage_GD_X {
                     let deltaX = Int(intValue)
                     self.logger.log(content: "✓ HID X movement captured: raw=\(deltaX)")
                     
-                    // Enqueue mouse event with scaled delta
+                    // Enqueue mouse event with scaled delta, carrying held buttons
                     let scaledDeltaX = deltaX * 2
                     let queueItem = MouseEventQueueItem(
                         deltaX: scaledDeltaX,
                         deltaY: 0,
-                        mouseEvent: 0x00,
+                        mouseEvent: self.hidButtonMask & MouseButtonMapper.supportedButtonMask,
                         wheelMovement: 0,
                         isDragged: false,
                         timestamp: CACurrentMediaTime(),
@@ -646,12 +676,12 @@ class MouseManager: MouseManagerProtocol {
                     let deltaY = Int(intValue)
                     self.logger.log(content: "✓ HID Y movement captured: raw=\(deltaY)")
                     
-                    // Enqueue mouse event with scaled delta
+                    // Enqueue mouse event with scaled delta, carrying held buttons
                     let scaledDeltaY = deltaY * 2
                     let queueItem = MouseEventQueueItem(
                         deltaX: 0,
                         deltaY: scaledDeltaY,
-                        mouseEvent: 0x00,
+                        mouseEvent: self.hidButtonMask & MouseButtonMapper.supportedButtonMask,
                         wheelMovement: 0,
                         isDragged: false,
                         timestamp: CACurrentMediaTime(),
@@ -670,30 +700,84 @@ class MouseManager: MouseManagerProtocol {
                         self.centerMouseCursor()
                         self.lastCenterTime = currentTime
                     }
-                }
-            }
-            // Handle mouse buttons
-            else if usagePage == kHIDPage_Button {
-                let mouseEvent = UInt8(usage == 1 ? 0x01 : (usage == 2 ? 0x02 : 0x04))
-                let isPressed = intValue != 0
-                let buttonName = (usage == 1) ? "Left" : ((usage == 2) ? "Right" : "Middle")
-                
-                self.logger.log(content: "✓ HID button event: \(buttonName) (code: \(mouseEvent)), Pressed: \(isPressed)")
-                
-                if isPressed {
+                } else if usage == kHIDUsage_GD_Wheel {
+                    // Vertical wheel: -1/+1 per notch; value is already in lines.
+                    let wheel = Int(intValue)
+                    guard wheel != 0 else { return }
                     let queueItem = MouseEventQueueItem(
                         deltaX: 0,
                         deltaY: 0,
-                        mouseEvent: mouseEvent,
-                        wheelMovement: 0,
-                        isDragged: true,
+                        mouseEvent: self.hidButtonMask & MouseButtonMapper.supportedButtonMask,
+                        wheelMovement: wheel,
+                        isDragged: false,
                         timestamp: CACurrentMediaTime(),
                         isAbsolute: false,
                         absoluteX: nil,
                         absoluteY: nil
                     )
                     self.enqueueMouseEvent(queueItem)
-                    self.logger.log(content: "  → Enqueued button event")
+                }
+            }
+            // Horizontal wheel / tilt wheel reports AC Pan on the Consumer page.
+            else if usagePage == kHIDPage_Consumer && usage == kHIDUsage_Csmr_ACPan {
+                let pan = Int(intValue)
+                guard pan != 0 else { return }
+                guard SerialPortStatus.shared.supportsMouseExtension else { return }
+                let queueItem = MouseEventQueueItem(
+                    deltaX: 0,
+                    deltaY: 0,
+                    mouseEvent: self.hidButtonMask & MouseButtonMapper.supportedButtonMask,
+                    wheelMovement: 0,
+                    horizontalPan: pan,
+                    isDragged: false,
+                    timestamp: CACurrentMediaTime(),
+                    isAbsolute: false,
+                    absoluteX: nil,
+                    absoluteY: nil
+                )
+                self.enqueueMouseEvent(queueItem)
+            }
+            // Handle mouse buttons (usage 1..5: left, right, middle, Back, Forward)
+            else if usagePage == kHIDPage_Button {
+                guard let buttonBit = MouseButtonMapper.bit(forHIDButtonUsage: Int(usage)) else {
+                    self.logger.log(content: "⚠ Unhandled HID button usage: \(usage)")
+                    return
+                }
+                // Button 4/5 require the firmware mouse extension; ignore otherwise.
+                if (buttonBit & ~MouseButtonMapper.supportedButtonMask) != 0 {
+                    self.logger.log(content: "HID side button ignored - firmware lacks CAP_MOUSE_EXT")
+                    return
+                }
+                let isPressed = intValue != 0
+                if isPressed {
+                    self.hidButtonMask |= buttonBit
+                } else {
+                    self.hidButtonMask &= ~buttonBit
+                }
+                let buttonName: String
+                switch buttonBit {
+                case SerialProtocolCommands.Mouse.BUTTON_LEFT: buttonName = "Left"
+                case SerialProtocolCommands.Mouse.BUTTON_RIGHT: buttonName = "Right"
+                case SerialProtocolCommands.Mouse.BUTTON_MIDDLE: buttonName = "Middle"
+                case SerialProtocolCommands.Mouse.BUTTON_BACK: buttonName = "Back"
+                default: buttonName = "Forward"
+                }
+                self.logger.log(content: "✓ HID button event: \(buttonName) (code: \(buttonBit)), Pressed: \(isPressed)")
+                
+                let queueItem = MouseEventQueueItem(
+                    deltaX: 0,
+                    deltaY: 0,
+                    mouseEvent: self.hidButtonMask & MouseButtonMapper.supportedButtonMask,
+                    wheelMovement: 0,
+                    isDragged: isPressed,
+                    timestamp: CACurrentMediaTime(),
+                    isAbsolute: false,
+                    absoluteX: nil,
+                    absoluteY: nil
+                )
+                self.enqueueMouseEvent(queueItem)
+                self.logger.log(content: "  → Enqueued button event")
+                if isPressed {
                     InputMonitorManager.shared.recordHIDMouseClick()
                 }
             } else {
@@ -727,6 +811,25 @@ class MouseManager: MouseManagerProtocol {
         guard isHIDMouseCaptured else { return }
         
         logger.log(content: "Releasing mouse from HID capture")
+
+        // Release any buttons still held on the target before dropping capture.
+        hidEventQueue.async { [weak self] in
+            guard let self = self, self.hidButtonMask != 0 else { return }
+            self.hidButtonMask = 0
+            let releaseItem = MouseEventQueueItem(
+                deltaX: 0,
+                deltaY: 0,
+                mouseEvent: 0x00,
+                wheelMovement: 0,
+                isDragged: false,
+                timestamp: CACurrentMediaTime(),
+                isAbsolute: false,
+                absoluteX: nil,
+                absoluteY: nil
+            )
+            self.enqueueMouseEvent(releaseItem)
+        }
+        resetHorizontalPanAccumulator()
         
         isHIDMouseCaptured = false
         NSCursor.unhide()
@@ -759,6 +862,10 @@ class MouseManager: MouseManagerProtocol {
         
         isHIDMonitoringActive = false
         isHIDMouseCaptured = false
+        hidEventQueue.async { [weak self] in
+            self?.hidButtonMask = 0
+        }
+        resetHorizontalPanAccumulator()
         
         // Clean up escape mechanism
         longPressTimer?.invalidate()
@@ -936,8 +1043,15 @@ class MouseManager: MouseManagerProtocol {
             // Handle click and scroll events
             let mouseEvent = convertHIDMouseEvent(event)
             let wheelMovement = event.type == .scrollWheel ? Int(event.scrollingDeltaY) : 0
+            let horizontalPan = event.type == .scrollWheel
+                ? horizontalPanLines(
+                    deltaX: event.scrollingDeltaX,
+                    hasPreciseDeltas: event.hasPreciseScrollingDeltas,
+                    phase: event.phase
+                )
+                : 0
             
-            logger.log(content: "Processing HID Click/Scroll: event=\(mouseEvent), wheel=\(wheelMovement)")
+            logger.log(content: "Processing HID Click/Scroll: event=\(mouseEvent), wheel=\(wheelMovement), hpan=\(horizontalPan)")
             
             // Track HID mouse click events
             if mouseEvent != 0x00 && (event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown) {
@@ -950,6 +1064,7 @@ class MouseManager: MouseManagerProtocol {
                 deltaY: 0,
                 mouseEvent: mouseEvent,
                 wheelMovement: Int(scrollWheelEventDeltaMapping(delta: wheelMovement)),
+                horizontalPan: horizontalPan,
                 isDragged: isDragEvent(event),
                 timestamp: CACurrentMediaTime(),
                 isAbsolute: false,
@@ -1050,7 +1165,7 @@ class MouseManager: MouseManagerProtocol {
         case .rightMouseDown, .rightMouseDragged:
             return 0x02
         case .otherMouseDown, .otherMouseDragged:
-            return 0x04
+            return MouseButtonMapper.bit(forButtonNumber: event.buttonNumber) ?? 0x00
         case .leftMouseUp, .rightMouseUp, .otherMouseUp:
             return 0x00
         default:
@@ -1082,7 +1197,7 @@ class MouseManager: MouseManagerProtocol {
         return isMouseLoopRunning
     }
     
-    func handleAbsoluteMouseAction(x: Int, y: Int, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00) {
+    func handleAbsoluteMouseAction(x: Int, y: Int, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00, horizontalPan: Int = 0) {
         // Skip mouse events if in keyboard only mode
         if UserSettings.shared.controlMode == .keyboardOnly {
             return
@@ -1125,10 +1240,16 @@ class MouseManager: MouseManagerProtocol {
             }
         }
         
-        mouserMapper.handleAbsoluteMouseAction(x: finalX, y: finalY, mouseEvent: mouseEvent, wheelMovement: self.scrollWheelEventDeltaMapping(delta: wheelMovement))
+        mouserMapper.handleAbsoluteMouseAction(
+            x: finalX,
+            y: finalY,
+            mouseEvent: mouseEvent,
+            wheelMovement: self.scrollWheelEventDeltaMapping(delta: wheelMovement),
+            horizontalPan: horizontalPan
+        )
     }
     
-    func handleRelativeMouseAction(dx: Int, dy: Int, mouseEvent: UInt8 = 0x00, wheelMovement: UInt8 = 0x00, dragged:Bool = false) {
+    func handleRelativeMouseAction(dx: Int, dy: Int, mouseEvent: UInt8 = 0x00, wheelMovement: UInt8 = 0x00, horizontalPan: Int = 0, dragged:Bool = false) {
         // Skip mouse events if in keyboard only mode
         if UserSettings.shared.controlMode == .keyboardOnly {
             return
@@ -1143,10 +1264,10 @@ class MouseManager: MouseManagerProtocol {
         }
         
         // Enqueue relative mouse event instead of processing directly
-        enqueueRelativeMouseEvent(dx: dx, dy: dy, mouseEvent: mouseEvent, wheelMovement: Int(wheelMovement), isDragged: dragged)
+        enqueueRelativeMouseEvent(dx: dx, dy: dy, mouseEvent: mouseEvent, wheelMovement: Int(wheelMovement), horizontalPan: horizontalPan, isDragged: dragged)
     }
     
-    private func handleRelativeMouseActionEvents(dx: Int, dy: Int, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00, dragged:Bool = false) {
+    private func handleRelativeMouseActionEvents(dx: Int, dy: Int, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00, horizontalPan: Int = 0, dragged:Bool = false) {
         // Apply overflow deltas from dropped events (if any)
         if adaptiveAccumulationEnabled && (overflowAccumulatedDeltaX != 0 || overflowAccumulatedDeltaY != 0) {
             accumulatedDeltaX += overflowAccumulatedDeltaX
@@ -1187,12 +1308,12 @@ class MouseManager: MouseManagerProtocol {
             skipMoveBack = true
             recordCount = 1  // Mark that we've just transitioned from dragging to non-dragging
             logger.log(content: "Reset mouse move counter - sending accumulated deltas, skipMoveBack enabled with recordCount=\(recordCount)")
-            mouserMapper.handleRelativeMouseAction(dx: accumulatedDeltaX, dy: accumulatedDeltaY, mouseEvent: mouseEvent, wheelMovement: self.scrollWheelEventDeltaMapping(delta: wheelMovement))
+            mouserMapper.handleRelativeMouseAction(dx: accumulatedDeltaX, dy: accumulatedDeltaY, mouseEvent: mouseEvent, wheelMovement: self.scrollWheelEventDeltaMapping(delta: wheelMovement), horizontalPan: horizontalPan)
         }
         self.dragging = dragged
 
         logger.log(content: "Events mode - Sending to MouseMapper: dx=\(accumulatedDeltaX), dy=\(accumulatedDeltaY), mouseEvent=\(mouseEvent), wheelMovement=\(wheelMovement)")
-        mouserMapper.handleRelativeMouseAction(dx: accumulatedDeltaX, dy: accumulatedDeltaY, mouseEvent: mouseEvent, wheelMovement: self.scrollWheelEventDeltaMapping(delta: wheelMovement))
+        mouserMapper.handleRelativeMouseAction(dx: accumulatedDeltaX, dy: accumulatedDeltaY, mouseEvent: mouseEvent, wheelMovement: self.scrollWheelEventDeltaMapping(delta: wheelMovement), horizontalPan: horizontalPan)
         recordOutputMouseEvent()
 
         // Store last sent deltas for display purposes
@@ -1213,7 +1334,7 @@ class MouseManager: MouseManagerProtocol {
         logger.log(content: "Events mode - deltas reset")
     }
     
-    private func handleRelativeMouseActionHID(dx: Int, dy: Int, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00) {
+    private func handleRelativeMouseActionHID(dx: Int, dy: Int, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00, horizontalPan: Int = 0) {
         // Apply throttling at output stage
         if shouldThrottleInputEvent() {
             throttledEventDropCount += 1
@@ -1221,8 +1342,8 @@ class MouseManager: MouseManagerProtocol {
         }
         
         // HID mode: pass deltas directly to serial without accumulation or complex logic
-        logger.log(content: "HID mode - Direct relative mouse action: dx=\(dx), dy=\(dy), mouseEvent=\(mouseEvent), wheelMovement=\(wheelMovement)")
-        mouserMapper.handleRelativeMouseAction(dx: dx, dy: dy, mouseEvent: mouseEvent, wheelMovement: self.scrollWheelEventDeltaMapping(delta: wheelMovement))
+        logger.log(content: "HID mode - Direct relative mouse action: dx=\(dx), dy=\(dy), mouseEvent=\(mouseEvent), wheelMovement=\(wheelMovement), horizontalPan=\(horizontalPan)")
+        mouserMapper.handleRelativeMouseAction(dx: dx, dy: dy, mouseEvent: mouseEvent, wheelMovement: self.scrollWheelEventDeltaMapping(delta: wheelMovement), horizontalPan: horizontalPan)
         recordOutputMouseEvent()
         logger.log(content: "[DEBUG] HID mode - Event recorded")
         // Store for display purposes

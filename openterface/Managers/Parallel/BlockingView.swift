@@ -22,7 +22,7 @@ final class BlockingView: NSView {
     // Track last modifier flags to detect presses/releases
     private var lastModifierFlags: NSEvent.ModifierFlags = []
 
-    private func enqueueMouseEvent(_ event: NSEvent, mouseEventCode: UInt8) {
+    private func enqueueMouseEvent(_ event: NSEvent, mouseEventCode: UInt8, horizontalPan: Int = 0) {
         // Use global mouse location similar to HIDMonitor for consistency
         let globalPoint = NSEvent.mouseLocation
         checkAndWrapMouseAtEdges(globalPoint)
@@ -41,8 +41,8 @@ final class BlockingView: NSView {
         let clampedY = max(0, min(4096, absY))
 
         let logger: LoggerProtocol = DependencyContainer.shared.resolve(LoggerProtocol.self)
-        logger.log(content: "[BlockingView][MouseInTarget:\(isMouseInTargetState)] Overlay mouse event -> code:\(mouseEventCode) x:\(clampedX) y:\(clampedY)")
-        MouseManager.shared.enqueueAbsoluteMouseEvent(x: clampedX, y: clampedY, mouseEvent: mouseEventCode, wheelMovement: 0)
+        logger.log(content: "[BlockingView][MouseInTarget:\(isMouseInTargetState)] Overlay mouse event -> code:\(mouseEventCode) x:\(clampedX) y:\(clampedY) hpan:\(horizontalPan)")
+        MouseManager.shared.enqueueAbsoluteMouseEvent(x: clampedX, y: clampedY, mouseEvent: mouseEventCode, wheelMovement: 0, horizontalPan: horizontalPan)
         
         // Post normalized remote mouse position for UI overlays (0..1, origin at top-left)
         let normX = Double(clampedX) / 4096.0
@@ -209,45 +209,69 @@ final class BlockingView: NSView {
         NSCursor.unhide()
     }
 
+    /// Button bitmap for the overlay path: held buttons come from the system
+    /// bitmask, the event's own button is forced on (down/drag) or off (up).
+    private func buttonMask(from event: NSEvent, pressed: Bool) -> UInt8 {
+        var mask = MouseButtonMapper.mask(fromPressedMouseButtons: NSEvent.pressedMouseButtons)
+        if let bit = MouseButtonMapper.bit(forButtonNumber: event.buttonNumber) {
+            if pressed {
+                mask |= bit
+            } else {
+                mask &= ~bit
+            }
+        }
+        return mask & MouseButtonMapper.supportedButtonMask
+    }
+
+    private func isButtonSupported(_ event: NSEvent) -> Bool {
+        guard let bit = MouseButtonMapper.bit(forButtonNumber: event.buttonNumber) else { return false }
+        return (bit & ~MouseButtonMapper.supportedButtonMask) == 0
+    }
+
     override func mouseMoved(with event: NSEvent) {
-        enqueueMouseEvent(event, mouseEventCode: 0x00)
+        let held = MouseButtonMapper.mask(fromPressedMouseButtons: NSEvent.pressedMouseButtons) & MouseButtonMapper.supportedButtonMask
+        enqueueMouseEvent(event, mouseEventCode: held)
     }
 
     override func mouseDragged(with event: NSEvent) {
         // Treat drag as button-held movement: map to left button while dragging
-        enqueueMouseEvent(event, mouseEventCode: 0x01)
+        enqueueMouseEvent(event, mouseEventCode: buttonMask(from: event, pressed: true))
     }
 
     override func rightMouseDragged(with event: NSEvent) {
-        enqueueMouseEvent(event, mouseEventCode: 0x02)
+        enqueueMouseEvent(event, mouseEventCode: buttonMask(from: event, pressed: true))
     }
 
     override func otherMouseDragged(with event: NSEvent) {
-        enqueueMouseEvent(event, mouseEventCode: 0x04)
+        guard isButtonSupported(event) else { return }
+        enqueueMouseEvent(event, mouseEventCode: buttonMask(from: event, pressed: true))
     }
 
     override func mouseDown(with event: NSEvent) {
-        enqueueMouseEvent(event, mouseEventCode: 0x01)
+        enqueueMouseEvent(event, mouseEventCode: buttonMask(from: event, pressed: true))
     }
 
     override func mouseUp(with event: NSEvent) {
-        enqueueMouseEvent(event, mouseEventCode: 0x00)
+        enqueueMouseEvent(event, mouseEventCode: buttonMask(from: event, pressed: false))
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        enqueueMouseEvent(event, mouseEventCode: 0x02)
+        enqueueMouseEvent(event, mouseEventCode: buttonMask(from: event, pressed: true))
     }
 
     override func rightMouseUp(with event: NSEvent) {
-        enqueueMouseEvent(event, mouseEventCode: 0x00)
+        enqueueMouseEvent(event, mouseEventCode: buttonMask(from: event, pressed: false))
     }
 
     override func otherMouseDown(with event: NSEvent) {
-        enqueueMouseEvent(event, mouseEventCode: 0x04)
+        // Middle = button 2, Back = 3, Forward = 4; side buttons need CAP_MOUSE_EXT.
+        guard isButtonSupported(event) else { return }
+        enqueueMouseEvent(event, mouseEventCode: buttonMask(from: event, pressed: true))
     }
 
     override func otherMouseUp(with event: NSEvent) {
-        enqueueMouseEvent(event, mouseEventCode: 0x00)
+        guard isButtonSupported(event) else { return }
+        enqueueMouseEvent(event, mouseEventCode: buttonMask(from: event, pressed: false))
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -264,7 +288,14 @@ final class BlockingView: NSView {
         let clampedY = max(0, min(4096, absY))
 
         let wheel = Int(event.scrollingDeltaY * 10)
-        MouseManager.shared.enqueueAbsoluteMouseEvent(x: clampedX, y: clampedY, mouseEvent: 0x00, wheelMovement: wheel)
+        let horizontalPan = MouseManager.shared.horizontalPanLines(
+            deltaX: event.scrollingDeltaX,
+            hasPreciseDeltas: event.hasPreciseScrollingDeltas,
+            phase: event.phase
+        )
+        let held = MouseButtonMapper.mask(fromPressedMouseButtons: NSEvent.pressedMouseButtons)
+            & MouseButtonMapper.supportedButtonMask
+        MouseManager.shared.enqueueAbsoluteMouseEvent(x: clampedX, y: clampedY, mouseEvent: held, wheelMovement: wheel, horizontalPan: horizontalPan)
     }
 
     // MARK: - Keyboard handling: forward to target KeyboardManager

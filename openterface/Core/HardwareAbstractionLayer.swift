@@ -213,6 +213,10 @@ class HardwareAbstractionLayer {
     private var logger: LoggerProtocol = DependencyContainer.shared.resolve(LoggerProtocol.self)
     private var videoChipset: VideoChipsetProtocol?
     private var controlChipset: ControlChipsetProtocol?
+    /// Serializes control-chipset detection between the hot-plug path (main thread)
+    /// and the periodic HAL retry (background queue). `try()` is used so neither
+    /// path blocks the other for the duration of a slow serial-port open.
+    private let controlDetectionLock = NSLock()
     
     private init() {}
     
@@ -222,7 +226,16 @@ class HardwareAbstractionLayer {
         logger.log(content: "🔍 HAL: Starting hardware detection...")
 
         let videoDetected = detectVideoChipset()
-        let controlDetected = detectControlChipset()
+        // If the periodic retry is already probing the control chipset on a background
+        // queue, do not start a second concurrent open attempt; that attempt will
+        // publish the chipset once it succeeds.
+        var controlDetected = false
+        if controlDetectionLock.try() {
+            defer { controlDetectionLock.unlock() }
+            controlDetected = detectControlChipset()
+        } else {
+            controlDetected = controlChipset != nil
+        }
 
         if videoDetected || controlDetected {
             logger.log(content: "✅ HAL: Hardware detection completed")
@@ -236,6 +249,8 @@ class HardwareAbstractionLayer {
     /// Retries control chipset detection. Called periodically when no control chipset
     /// was found at startup (e.g. USB device not yet enumerated).
     func detectAndInitializeControlChipset() {
+        guard controlDetectionLock.try() else { return }
+        defer { controlDetectionLock.unlock() }
         if detectControlChipset() {
             logger.log(content: "✅ HAL: Control chipset detected on retry")
         }
@@ -303,9 +318,11 @@ class HardwareAbstractionLayer {
                     return true
                 }
                 // Device detected by VID/PID but initialization failed (serial port not open yet).
-                // Clear the type so mouse/HID events don't route to an unopened port.
+                // Clear both the type and the chipset reference so mouse/HID events don't route
+                // to an unopened port AND the periodic HAL retry (which only runs while
+                // getCurrentControlChipset() == nil && type == .unknown) can retry.
                 // Do NOT fall through to CH9329 detection.
-                // The periodic HAL timer will retry detection when the serial port is available.
+                controlChipset = nil
                 AppStatus.controlChipsetType = .unknown
                 logger.log(content: "CH32V208 detected but initialization deferred (serial port not yet open)")
                 return false

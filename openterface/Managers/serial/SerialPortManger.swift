@@ -49,7 +49,9 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
         parser.onMessage = { [weak self] messageData in
             guard let self = self else { return }
             DispatchQueue.main.async {
-                self.isDeviceReady = true
+                // Only touch the @Published flag on an actual transition; assigning it
+                // unconditionally invalidates observers on every RX frame (40+/s during paste).
+                if !self.isDeviceReady { self.isDeviceReady = true }
                 self.errorAlertShown = false
             }
             self.responseHandler.handleSerialData(data: messageData)
@@ -103,6 +105,32 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
     private let ackTrackingInterval: TimeInterval = 5.0  // Calculate over 5 seconds
     private let ackRateSmoothingFactor: Double = 0.3  // EMA smoothing factor (0-1, lower = smoother)
     var disablePeriodicAckReset: Bool = false  // Set to true during stress tests to prevent periodic resets
+
+    // ACK statistics coalescing. ACKs arrive per HID frame (2 per pasted character), and
+    // publishing @Published per ACK invalidated every observing view. Updates are recorded
+    // under a lock and flushed to the published properties at 2 Hz on the main thread.
+    private let ackStatsLock = NSLock()
+    private var pendingKeyboardLatency: Double = 0.0
+    private var pendingMouseLatency: Double = 0.0
+    private var pendingKeyboardMaxLatency: Double = 0.0
+    private var pendingMouseMaxLatency: Double = 0.0
+    private var pendingKeyboardAckRate: Double = 0.0
+    private var pendingMouseAckRate: Double = 0.0
+    private var keyboardAckRateSmoothedInternal: Double = 0.0
+    private var mouseAckRateSmoothedInternal: Double = 0.0
+    private var ackStatsRatesDirty = false
+    private var ackStatsFlushTimer: DispatchSourceTimer?
+
+    /// Dedicated queue for RX framing/parsing. ORSSerialPort delivers `didReceive` on the
+    /// main queue; doing the framing there is wasted main-thread time.
+    private let rxQueue = DispatchQueue(label: "com.openterface.serial.rx", qos: .userInitiated)
+
+    /// The parser buffer is owned by `rxQueue`; reset it there to avoid racing `append`.
+    private func resetParserOnRxQueue() {
+        rxQueue.async { [weak self] in
+            self?.messageParser.reset()
+        }
+    }
     
     // SD Card operation async tracking - now handled by response handler
     private var sdOperationIdCounter: UInt8 = 0
@@ -261,7 +289,7 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
     }
 
     func serialPortWasOpened(_ serialPort: ORSSerialPort) {
-        messageParser.reset()
+        resetParserOnRxQueue()
 
         if logger.SerialDataPrint { logger.log(content: "Serial opened") }
         
@@ -270,7 +298,7 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
     }
     
     func serialPortWasClosed(_ serialPort: ORSSerialPort) {
-        messageParser.reset()
+        resetParserOnRxQueue()
 
         if logger.SerialDataPrint { logger.log(content: "Serial port was closed") }
 
@@ -283,45 +311,114 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
         // Record the timestamp of this serial data reception
         lastSerialDate = Date()
         
-        let dataString = data.map { String(format: "%02X", $0) }.joined(separator: " ")
-        
-        if logger.SerialDataPrint {
-            logger.log(content: "[Baudrate:\(self.baudrate)] Rx: \(dataString)")
+        // Frame/parse off the main queue; handlers dispatch their UI updates to main themselves
+        rxQueue.async { [weak self] in
+            guard let self = self else { return }
+            
+            if self.logger.SerialDataPrint {
+                let dataString = data.map { String(format: "%02X", $0) }.joined(separator: " ")
+                self.logger.log(content: "[Baudrate:\(self.baudrate)] Rx: \(dataString)")
+            }
+            
+            // Parse and dispatch complete messages
+            self.messageParser.append(data)
         }
-        
-        // Parse and dispatch complete messages
-        messageParser.append(data)
     }
     
     // MARK: - SerialResponseHandlerDelegate Implementation
     
     func updateKeyboardLatency(_ latency: Double, maxLatency: Double) {
-        keyboardAckLatency = latency
-        if latency > keyboardMaxLatency { keyboardMaxLatency = latency }
+        ackStatsLock.lock()
+        pendingKeyboardLatency = latency
+        if latency > pendingKeyboardMaxLatency { pendingKeyboardMaxLatency = latency }
         keyboardAckCount += 1
+        ackStatsLock.unlock()
+        scheduleAckStatsFlushTimerIfNeeded()
     }
     
     func updateMouseLatency(_ latency: Double, maxLatency: Double) {
-        mouseAckLatency = latency
-        if latency > mouseMaxLatency { mouseMaxLatency = latency }
+        ackStatsLock.lock()
+        pendingMouseLatency = latency
+        if latency > pendingMouseMaxLatency { pendingMouseMaxLatency = latency }
         mouseAckCount += 1
+        ackStatsLock.unlock()
+        scheduleAckStatsFlushTimerIfNeeded()
     }
     
     func updateAckRates() {
         guard !disablePeriodicAckReset else { return }
         let now = Date().timeIntervalSince1970
+        ackStatsLock.lock()
         let elapsed = now - ackTrackingStartTime
-        guard elapsed >= ackTrackingInterval else { return }
+        guard elapsed >= ackTrackingInterval else {
+            ackStatsLock.unlock()
+            return
+        }
 
         let kbRate = Double(keyboardAckCount) / elapsed
         let mouseRate = Double(mouseAckCount) / elapsed
-        keyboardAckRate = kbRate
-        mouseAckRate = mouseRate
-        keyboardAckRateSmoothed = ackRateSmoothingFactor * kbRate + (1.0 - ackRateSmoothingFactor) * keyboardAckRateSmoothed
-        mouseAckRateSmoothed = ackRateSmoothingFactor * mouseRate + (1.0 - ackRateSmoothingFactor) * mouseAckRateSmoothed
+        pendingKeyboardAckRate = kbRate
+        pendingMouseAckRate = mouseRate
+        keyboardAckRateSmoothedInternal = ackRateSmoothingFactor * kbRate + (1.0 - ackRateSmoothingFactor) * keyboardAckRateSmoothedInternal
+        mouseAckRateSmoothedInternal = ackRateSmoothingFactor * mouseRate + (1.0 - ackRateSmoothingFactor) * mouseAckRateSmoothedInternal
         keyboardAckCount = 0
         mouseAckCount = 0
         ackTrackingStartTime = now
+        ackStatsRatesDirty = true
+        ackStatsLock.unlock()
+        scheduleAckStatsFlushTimerIfNeeded()
+    }
+
+    /// Lazily starts the 2 Hz main-thread flush of coalesced ACK statistics.
+    private func scheduleAckStatsFlushTimerIfNeeded() {
+        ackStatsLock.lock()
+        let needsTimer = ackStatsFlushTimer == nil
+        ackStatsLock.unlock()
+        guard needsTimer else { return }
+        
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.ackStatsLock.lock()
+            guard self.ackStatsFlushTimer == nil else {
+                self.ackStatsLock.unlock()
+                return
+            }
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+            timer.setEventHandler { [weak self] in
+                self?.flushAckStats()
+            }
+            self.ackStatsFlushTimer = timer
+            self.ackStatsLock.unlock()
+            timer.resume()
+        }
+    }
+    
+    /// Publishes coalesced ACK statistics. Must run on the main thread.
+    private func flushAckStats() {
+        ackStatsLock.lock()
+        let kbLatency = pendingKeyboardLatency
+        let mouseLatency = pendingMouseLatency
+        let kbMax = pendingKeyboardMaxLatency
+        let mouseMax = pendingMouseMaxLatency
+        let kbRate = pendingKeyboardAckRate
+        let mouseRate = pendingMouseAckRate
+        let kbSmoothed = keyboardAckRateSmoothedInternal
+        let mouseSmoothed = mouseAckRateSmoothedInternal
+        let ratesDirty = ackStatsRatesDirty
+        ackStatsRatesDirty = false
+        ackStatsLock.unlock()
+        
+        if kbLatency != keyboardAckLatency { keyboardAckLatency = kbLatency }
+        if mouseLatency != mouseAckLatency { mouseAckLatency = mouseLatency }
+        if kbMax > keyboardMaxLatency { keyboardMaxLatency = kbMax }
+        if mouseMax > mouseMaxLatency { mouseMaxLatency = mouseMax }
+        if ratesDirty {
+            if kbRate != keyboardAckRate { keyboardAckRate = kbRate }
+            if mouseRate != mouseAckRate { mouseAckRate = mouseRate }
+            if kbSmoothed != keyboardAckRateSmoothed { keyboardAckRateSmoothed = kbSmoothed }
+            if mouseSmoothed != mouseAckRateSmoothed { mouseAckRateSmoothed = mouseSmoothed }
+        }
     }
     
     func updateDeviceConfiguration(baudrate: Int, mode: UInt8) {
@@ -489,7 +586,9 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
                 // available when tryOpenSerialPort was first called during app launch,
                 // or the device may have reconnected with a different port path.
                 if let freshPorts = self.serialPortManager.availablePorts as? [ORSSerialPort] {
-                    self.serialPorts = freshPorts
+                    DispatchQueue.main.async { [weak self] in
+                        self?.serialPorts = freshPorts
+                    }
                 }
                 if self.serialPorts.isEmpty {
                     logger.log(content: "No serial ports available, waiting before retry")
@@ -663,10 +762,12 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
         let effectiveBaudrate = baudrate > 0 ? baudrate : UserSettings.shared.preferredBaudrate.rawValue
         
         self.logger.log(content: "Opening serial port at baudrate: \(effectiveBaudrate)")
-        messageParser.reset()
+        resetParserOnRxQueue()
         self.serialPort?.baudRate = NSNumber(value: effectiveBaudrate)
         self.serialPort?.delegate = self
-        self.baudrate = effectiveBaudrate
+        DispatchQueue.main.async { [weak self] in
+            self?.baudrate = effectiveBaudrate
+        }
         
         if let port = self.serialPort {
             if port.isOpen {
@@ -698,7 +799,7 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
     func closeSerialPort() {
         logger.log(content: "Close serial port..")
         self.isDeviceReady = false
-        messageParser.reset()
+        resetParserOnRxQueue()
         self.serialPort?.close()
         
         // Stop SD card polling timer
@@ -709,6 +810,9 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
             SerialPortStatus.shared.isKeyboardConnected = false
             SerialPortStatus.shared.isMouseConnected = false
             SerialPortStatus.shared.isControlChipsetReady = false
+            // Forget firmware capabilities until the next GET_INFO reply after reconnect.
+            SerialPortStatus.shared.capabilities = 0
+            SerialPortStatus.shared.supportsMouseExtension = false
         }
     }
     
@@ -1127,19 +1231,29 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
     /// Resets ACK (acknowledgement) counters and tracking timestamp
     /// Call this before starting stress tests to ensure accurate ACK rate calculations
     public func resetAckCounters() {
+        ackStatsLock.lock()
         keyboardAckCount = 0
         mouseAckCount = 0
         ackTrackingStartTime = Date().timeIntervalSince1970
+        pendingKeyboardAckRate = 0.0
+        pendingMouseAckRate = 0.0
+        keyboardAckRateSmoothedInternal = 0.0
+        mouseAckRateSmoothedInternal = 0.0
+        ackStatsRatesDirty = true
+        ackStatsLock.unlock()
         keyboardAckRate = 0.0
         mouseAckRate = 0.0
         keyboardAckRateSmoothed = 0.0
         mouseAckRateSmoothed = 0.0
+        scheduleAckStatsFlushTimerIfNeeded()
         logger.log(content: "ACK counters reset for new stress test")
     }
     
     /// Gets the current ACK counts for keyboard and mouse
     /// Returns a tuple of (keyboardAckCount, mouseAckCount)
     public func getCurrentAckCounts() -> (keyboard: Int, mouse: Int) {
+        ackStatsLock.lock()
+        defer { ackStatsLock.unlock() }
         return (keyboard: keyboardAckCount, mouse: mouseAckCount)
     }
     
@@ -1329,36 +1443,99 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
     func tryOpenSerialPortForCH32V208Sync(timeout: TimeInterval) -> Bool {
         logger.log(content: "Opening CH32V208 serial port (sync, timeout: \(timeout)s)")
 
-        // Try the async open first
-        tryOpenSerialPortForCH32V208WithRetry(attempt: 1)
+        if self.isPaused {
+            logger.log(content: "[CH32V208] Connection attempts are paused, returning early")
+            return false
+        }
 
-        // Poll for port to be open and device ready
-        let waitStart = Date()
-        var initialOpenSucceeded = false
-        while Date().timeIntervalSince(waitStart) < timeout {
+        self.isTrying = true
+        defer { self.isTrying = false }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        let pollInterval: TimeInterval = 0.05
+        let rediscoverInterval: TimeInterval = 0.25
+        // USB enumeration triggers spurious disconnect notifications that can close the
+        // port milliseconds after it opens. Require the open+ready state to hold for a
+        // short window before reporting success.
+        let stabilizationWindow: TimeInterval = 0.2
+
+        var lastDiscovery = Date.distantPast
+        var stableSince: Date?
+        var loggedOpen = false
+
+        while Date() < deadline {
             if serialPort?.isOpen == true && isDeviceReady {
-                logger.log(content: "CH32V208 serial port opened successfully (sync)")
-                initialOpenSucceeded = true
-                // Wait a brief stabilization period — USB enumeration can trigger
-                // spurious disconnect notifications that close the port milliseconds
-                // after it opens. If that happens, re-open once.
-                usleep(200_000) // 200ms stabilization window
-                if serialPort?.isOpen == true && isDeviceReady {
-                    return true
+                if let since = stableSince {
+                    if Date().timeIntervalSince(since) >= stabilizationWindow {
+                        if !loggedOpen {
+                            logger.log(content: "CH32V208 serial port opened successfully (sync)")
+                        }
+                        return true
+                    }
+                } else {
+                    stableSince = Date()
+                    if !loggedOpen {
+                        loggedOpen = true
+                        logger.log(content: "CH32V208 serial port opened, verifying stability...")
+                    }
                 }
-                logger.log(content: "Port closed during stabilization, re-opening...")
-                tryOpenSerialPortForCH32V208WithRetry(attempt: 1)
-                usleep(100_000) // 100ms for re-open to settle
-                if serialPort?.isOpen == true && isDeviceReady {
-                    logger.log(content: "CH32V208 serial port re-opened successfully (sync)")
-                    return true
+            } else {
+                stableSince = nil
+                let now = Date()
+                if now.timeIntervalSince(lastDiscovery) >= rediscoverInterval {
+                    lastDiscovery = now
+                    // The USB serial node appears asynchronously after the USB device is
+                    // enumerated (and ORSSerialPort discovers it even later). Keep looking
+                    // while waiting instead of giving up after the first miss.
+                    refreshCH32V208SerialPort()
                 }
             }
-            usleep(50_000) // 50ms between polls
+            waitForNextCH32V208Poll(pollInterval)
         }
 
         logger.log(content: "CH32V208 serial port did not open within timeout")
         return false
+    }
+
+    /// Sleeps for one poll interval. On the main thread the run loop is serviced so
+    /// ORSSerialPort notifications (which populate `availablePorts`) can be delivered
+    /// and the UI does not freeze while waiting for the serial node.
+    private func waitForNextCH32V208Poll(_ interval: TimeInterval) {
+        if Thread.isMainThread {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(interval))
+        } else {
+            usleep(useconds_t(interval * 1_000_000))
+        }
+    }
+
+    /// Refreshes the serial port list, selects the CH32V208 port and opens it when
+    /// available. Safe to call repeatedly while the port is still being enumerated.
+    private func refreshCH32V208SerialPort() {
+        if let availablePorts = serialPortManager.availablePorts as? [ORSSerialPort], !availablePorts.isEmpty {
+            self.serialPorts = availablePorts
+        }
+
+        guard let candidate = getSerialPortPathFromUSBManager(verbose: false) else { return }
+        self.serialPort = candidate
+
+        if candidate.isOpen {
+            if !isDeviceReady {
+                logger.log(content: "CH32V208 serial port already open, marking device ready")
+                setCH32V208DeviceReady()
+            }
+            return
+        }
+
+        let preferredBaudrate = UserSettings.shared.preferredBaudrate.rawValue
+        logger.log(content: "Opening CH32V208 serial port at preferred baudrate: \(preferredBaudrate), path: \(candidate.path)")
+        self.openSerialPort(baudrate: preferredBaudrate)
+
+        if candidate.isOpen {
+            logger.log(content: "CH32V208 serial port opened successfully")
+            setCH32V208DeviceReady()
+        } else {
+            logger.log(content: "Failed to open CH32V208 serial port, will retry until timeout")
+        }
     }
     
     private func tryOpenSerialPortForCH32V208WithRetry(attempt: Int) {
@@ -1391,9 +1568,9 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
                     self?.tryOpenSerialPortForCH32V208WithRetry(attempt: attempt + 1)
                 }
             } else {
-                if attempt == 1 {
-                    self.isTrying = false
-                }
+                // Retries exhausted — release the in-flight flag so later connection
+                // attempts (notifications / periodic HAL retry) are not blocked forever.
+                self.isTrying = false
             }
             return
         }
@@ -1431,10 +1608,9 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
                     }
                 } else {
                     logger.log(content: "Failed to open CH32V208 serial port after \(attempt) attempts")
-                    
-                    if attempt == 1 {
-                        self.isTrying = false
-                    }
+                    // Release the in-flight flag on exhaustion so later attempts are
+                    // not rejected with "Already trying to connect".
+                    self.isTrying = false
                     
                     // Set default connection status even if port failed to open
                     DispatchQueue.main.async {
@@ -1488,35 +1664,43 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
     /// Get the preferred serial port path from USB device manager
     /// This method tries to find the serial port path based on the detected control chip device
     /// or falls back to the default USB serial device identified during device grouping
-    private func getSerialPortPathFromUSBManager() -> ORSSerialPort? {
+    /// - Parameter verbose: when false, repetitive discovery logs are suppressed (used
+    ///   by the CH32V208 sync wait loop, which retries several times per second).
+    private func getSerialPortPathFromUSBManager(verbose: Bool = true) -> ORSSerialPort? {
         // Get the expected serial device path from USB device manager
-        if let expectedPath = USBDevicesManager.shared.getExpectedSerialDevicePath() {
+        if verbose, let expectedPath = USBDevicesManager.shared.getExpectedSerialDevicePath() {
             logger.log(content: "USB device manager provided expected serial device path hint: \(expectedPath)")
         }
         
         // Log information about all device groups
-        let groupsInfo = USBDevicesManager.shared.getDeviceGroupsInfo()
-        if !groupsInfo.isEmpty {
-            logger.log(content: "Found \(groupsInfo.count) device groups with total \(USBDevicesManager.shared.getTotalDeviceCount()) devices")
+        if verbose {
+            let groupsInfo = USBDevicesManager.shared.getDeviceGroupsInfo()
+            if !groupsInfo.isEmpty {
+                logger.log(content: "Found \(groupsInfo.count) device groups with total \(USBDevicesManager.shared.getTotalDeviceCount()) devices")
+            }
         }
         
         // First, try to find serial port based on control chip device location
         if let controlDevice = USBDevicesManager.shared.getControlChipDevice() {
-            logger.log(content: "Looking for serial port matching control chip device: \(controlDevice.productName) at \(controlDevice.locationID)")
-            
-            if let groupIndex = USBDevicesManager.shared.findGroupContaining(device: controlDevice) {
-                logger.log(content: "Control chip device found in group \(groupIndex)")
+            if verbose {
+                logger.log(content: "Looking for serial port matching control chip device: \(controlDevice.productName) at \(controlDevice.locationID)")
+                
+                if let groupIndex = USBDevicesManager.shared.findGroupContaining(device: controlDevice) {
+                    logger.log(content: "Control chip device found in group \(groupIndex)")
+                }
             }
             
             // Try to find a serial port that might be related to this USB device
             // This is challenging because ORSSerial doesn't provide direct USB device correlation
             // We'll use the existing filtering but prefer ports that might be related
-            return findBestMatchingSerialPort(for: controlDevice)
+            return findBestMatchingSerialPort(for: controlDevice, verbose: verbose)
         }
         
         // Fallback to name-based search
-        logger.log(content: "No USB device manager info available, falling back to name-based search")
-        return self.serialPorts.filter{ $0.path.contains("usbserial")}.first
+        if verbose {
+            logger.log(content: "No USB device manager info available, falling back to name-based search")
+        }
+        return self.serialPorts.filter{ $0.path.contains("usbserial") || $0.path.contains("usbmodem") }.first
     }
     
     /// Find the best matching serial port for a given USB device
@@ -1524,22 +1708,22 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
     /// Only matches actual USB-to-serial adapters ("usbserial" or "usbmodem" in the path).
     /// Returns nil if no match found — the caller will retry later rather than connecting
     /// to a wrong device (which triggers destructive factory reset loops).
-    private func findBestMatchingSerialPort(for usbDevice: USBDeviceInfo) -> ORSSerialPort? {
+    private func findBestMatchingSerialPort(for usbDevice: USBDeviceInfo, verbose: Bool = true) -> ORSSerialPort? {
         // Look for serial ports that contain "usbserial" (the typical pattern for USB serial devices)
         let usbSerialPorts = self.serialPorts.filter{ $0.path.contains("usbserial") || $0.path.contains("usbmodem")}
 
         if usbSerialPorts.count == 1 {
             // If there's only one USB serial port, it's likely the one we want
-            logger.log(content: "Found single USB serial port: \(usbSerialPorts[0].path)")
+            if verbose { logger.log(content: "Found single USB serial port: \(usbSerialPorts[0].path)") }
             return usbSerialPorts.first
         } else if usbSerialPorts.count > 1 {
             // Multiple USB serial ports - try to find the best match
-            logger.log(content: "Found \(usbSerialPorts.count) USB serial ports, attempting to find best match")
+            if verbose { logger.log(content: "Found \(usbSerialPorts.count) USB serial ports, attempting to find best match") }
 
             // For now, return the first one as we don't have enough correlation info
             // This could be enhanced in the future with more sophisticated matching
             if let firstPort = usbSerialPorts.first {
-                logger.log(content: "Selected first USB serial port: \(firstPort.path)")
+                if verbose { logger.log(content: "Selected first USB serial port: \(firstPort.path)") }
                 return firstPort
             }
         }
@@ -1547,7 +1731,7 @@ class SerialPortManager: NSObject, ORSSerialPortDelegate, SerialPortManagerProto
         // No USB serial ports found — will retry when ports are available.
         // Do NOT fall back to non-usbserial ports; connecting to the wrong device
         // (e.g. /dev/cu.debug-console) triggers factory reset loops.
-        logger.log(content: "No USB serial ports found for device: \(usbDevice.productName) (will retry)")
+        if verbose { logger.log(content: "No USB serial ports found for device: \(usbDevice.productName) (will retry)") }
         return nil
     }
 

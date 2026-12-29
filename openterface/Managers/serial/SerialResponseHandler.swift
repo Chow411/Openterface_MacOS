@@ -224,6 +224,13 @@ extension SerialResponseHandler {
         // Update device capabilities based on chip version (non-UI, safe off main thread)
         deviceCapabilities = DeviceCapabilities.forChipVersion(chipVersion)
 
+        // GET_INFO reply payload data[4] (frame index 9) carries the capability
+        // bitmap; bit0 = mouse extension (Button 4/5 + AC Pan). Legacy firmware
+        // and stock CH9329 report 0, so extended frames stay disabled until a
+        // reply explicitly advertises the extension.
+        let capabilities = SerialProtocolCommands.DeviceInfo.capabilities(fromHidInfoResponse: data)
+        let supportsMouseExtension = SerialProtocolCommands.DeviceInfo.mouseExtensionSupported(fromHidInfoResponse: data)
+
         let isTargetConnected = data[6] == 0x01
         let isNumLockOn = (data[7] & 0x01) == 0x01
         let isCapLockOn = (data[7] & 0x02) == 0x02
@@ -240,21 +247,23 @@ extension SerialResponseHandler {
             SerialPortStatus.shared.isNumLockOn = isNumLockOn
             SerialPortStatus.shared.isCapLockOn = isCapLockOn
             SerialPortStatus.shared.isScrollOn = isScrollOn
+            SerialPortStatus.shared.capabilities = capabilities
+            SerialPortStatus.shared.supportsMouseExtension = supportsMouseExtension
         }
     }
     
     private func handleKeyboardAck(_ data: Data) {
         let kbStatus = data[5]
         
-        // Calculate keyboard acknowledgement latency on dedicated timestamp queue
+        // Calculate keyboard acknowledgement latency on dedicated timestamp queue.
+        // The delegate coalesces these and publishes on the main thread at 2 Hz, so no
+        // per-ACK main-queue hop is needed here.
         timestampQueue.async { [weak self] in
             guard let self = self else { return }
             if let sendTime = self.lastKeyboardSendTime {
                 let latency = Date().timeIntervalSince(sendTime) * 1000  // Convert to milliseconds
-                DispatchQueue.main.async { [weak self] in
-                    self?.delegate?.updateKeyboardLatency(latency, maxLatency: 0.0)
-                    self?.delegate?.updateAckRates()
-                }
+                self.delegate?.updateKeyboardLatency(latency, maxLatency: 0.0)
+                self.delegate?.updateAckRates()
             }
         }
         
@@ -273,15 +282,14 @@ extension SerialResponseHandler {
     private func handleMouseAck(_ data: Data, cmd: UInt8) {
         let mouseStatus = data[5]
         
-        // Calculate mouse acknowledgement latency on dedicated timestamp queue
+        // Calculate mouse acknowledgement latency on dedicated timestamp queue (see
+        // handleKeyboardAck — publishing is coalesced by the delegate).
         timestampQueue.async { [weak self] in
             guard let self = self else { return }
             if let sendTime = self.lastMouseSendTime {
                 let latency = Date().timeIntervalSince(sendTime) * 1000  // Convert to milliseconds
-                DispatchQueue.main.async { [weak self] in
-                    self?.delegate?.updateMouseLatency(latency, maxLatency: 0.0)
-                    self?.delegate?.updateAckRates()
-                }
+                self.delegate?.updateMouseLatency(latency, maxLatency: 0.0)
+                self.delegate?.updateAckRates()
             }
         }
         
@@ -350,13 +358,13 @@ extension SerialResponseHandler {
             logger.log(content: "CH32V208: SD card direction unknown (0x\(String(format: "%02X", dir)))")
         }
         
-        // Update shared status and publish on main thread.
+        // Update shared status and publish on main thread (this handler may run on the RX queue).
         // SerialPortManager subscribes to $sdCardDirection and pushes AppStatus
         // from there, so AppStatus is NOT modified here.
-        SerialPortStatus.shared.sdCardDirection = resolvedDirection
         let captured = resolvedDirection
-        DispatchQueue.main.async {
-            self.sdCardDirection = captured
+        DispatchQueue.main.async { [weak self] in
+            SerialPortStatus.shared.sdCardDirection = captured
+            self?.sdCardDirection = captured
         }
         
         // Drain pending set-operation callbacks (setSdToHost / setSdToTarget).

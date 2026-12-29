@@ -42,4 +42,9 @@ class SerialPortStatus: ObservableObject {
     @Published var isCapLockOn: Bool = false
     @Published var isScrollOn: Bool = false
     @Published var sdCardDirection: SDCardDirection = .unknown
+    /// Capability bitmap from the last GET_INFO (0x81) reply (payload data[4]).
+    @Published var capabilities: UInt8 = 0
+    /// True when the firmware advertises the mouse extension (Button 4/5 + AC Pan).
+    /// Reset on port close; only valid after a GET_INFO reply has been parsed.
+    @Published var supportsMouseExtension: Bool = false
 }

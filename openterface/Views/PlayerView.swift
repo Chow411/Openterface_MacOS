@@ -57,6 +57,9 @@ class PlayerView: NSView, NSWindowDelegate {
             name: .AVCaptureSessionDidStopRunning, 
             object: captureSession
         )
+        
+        // Ensure initial state shows proper background when session hasn't started yet
+        updateBackgroundForSessionState()
     }
 
     func setupLayer() {    
@@ -199,9 +202,10 @@ class PlayerView: NSView, NSWindowDelegate {
 
         previewLayer.setAffineTransform(transform)
         
-        // Fade playerBackgroundImage opacity when zooming to prevent sublayer visibility at edges
-        // This is done in the same transaction as the zoom transform for smooth animation
-        if zoomLevel > 1.0 {
+        // Only hide background image when zooming AND session is actively running
+        // This ensures the initial image shows when device is disconnected
+        let isSessionRunning = previewLayer.session?.isRunning ?? false
+        if zoomLevel > 1.0 && isSessionRunning {
             playerBackgroundImage.opacity = 0.0
         } else {
             playerBackgroundImage.opacity = 1.0
@@ -248,6 +252,7 @@ class PlayerView: NSView, NSWindowDelegate {
         DispatchQueue.main.async {
             self.needsLayout = true
             self.needsDisplay = true
+            self.updateBackgroundForSessionState()
         }
     }
     
@@ -257,6 +262,24 @@ class PlayerView: NSView, NSWindowDelegate {
         DispatchQueue.main.async {
             self.needsLayout = true
             self.needsDisplay = true
+            self.updateBackgroundForSessionState()
+        }
+    }
+    
+    /// Updates the background image visibility based on session state
+    /// When session is not running (device disconnected or not yet started), show the initial image
+    /// When session is running and zoomed in, hide the background to prevent edge artifacts
+    private func updateBackgroundForSessionState() {
+        let isSessionRunning = previewLayer?.session?.isRunning ?? false
+        
+        if !isSessionRunning {
+            // Session stopped - show the initial background image
+            playerBackgroundImage.opacity = 1.0
+            playerBackgroundImage.isHidden = false
+            // Reset any zoom transform on the preview layer
+            if let previewLayer = previewLayer {
+                previewLayer.setAffineTransform(CGAffineTransform.identity)
+            }
         }
     }
     
@@ -309,7 +332,7 @@ class PlayerView: NSView, NSWindowDelegate {
             }
         }
         
-        handleMouseMovement(with: event, mouseEvent: 0x01)
+        handleMouseMovement(with: event, mouseEvent: buttonMask(from: event, pressed: true))
         if UserSettings.shared.MouseControl == .relativeEvents {
             AppStatus.isFouceWindow = true
             NSCursor.hide()
@@ -318,23 +341,28 @@ class PlayerView: NSView, NSWindowDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
-        handleMouseMovement(with: event, mouseEvent: 0x00)
+        handleMouseMovement(with: event, mouseEvent: buttonMask(from: event, pressed: false))
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        handleMouseMovement(with: event, mouseEvent: 0x02)
+        handleMouseMovement(with: event, mouseEvent: buttonMask(from: event, pressed: true))
     }
 
     override func rightMouseUp(with event: NSEvent) {
-        handleMouseMovement(with: event, mouseEvent: 0x00)
+        handleMouseMovement(with: event, mouseEvent: buttonMask(from: event, pressed: false))
     }
 
     override func otherMouseDown(with event: NSEvent) {
-        handleMouseMovement(with: event, mouseEvent: 0x04)
+        // Button 2 = middle, 3 = Button 4 (Back), 4 = Button 5 (Forward).
+        // Side buttons are ignored unless the firmware advertises CAP_MOUSE_EXT;
+        // they must never fall back to the middle button.
+        guard isButtonSupported(event) else { return }
+        handleMouseMovement(with: event, mouseEvent: buttonMask(from: event, pressed: true))
     }
 
     override func otherMouseUp(with event: NSEvent) {
-        handleMouseMovement(with: event, mouseEvent: 0x00)
+        guard isButtonSupported(event) else { return }
+        handleMouseMovement(with: event, mouseEvent: buttonMask(from: event, pressed: false))
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -404,35 +432,54 @@ class PlayerView: NSView, NSWindowDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        handleMouseMovement(with: event, mouseEvent: 0x01)
+        handleMouseMovement(with: event, mouseEvent: buttonMask(from: event, pressed: true))
     }
     
     override func rightMouseDragged(with event: NSEvent) {
-        handleMouseMovement(with: event, mouseEvent: 0x02)
+        handleMouseMovement(with: event, mouseEvent: buttonMask(from: event, pressed: true))
     }
     
     override func otherMouseDragged(with event: NSEvent) {
-        handleMouseMovement(with: event, mouseEvent: 0x04)  // Be AWARE! 0x04 may not match to Middle mouse button correctly! Need to Test Further!
+        guard isButtonSupported(event) else { return }
+        handleMouseMovement(with: event, mouseEvent: buttonMask(from: event, pressed: true))
     }
 
     override func scrollWheel(with event: NSEvent) {
         let wheelMovement = Int(event.scrollingDeltaY)
+        // Horizontal wheel / trackpad pan -> AC Pan lines (positive = pan right).
+        let horizontalPan = MouseManager.shared.horizontalPanLines(
+            deltaX: event.scrollingDeltaX,
+            hasPreciseDeltas: event.hasPreciseScrollingDeltas,
+            phase: event.phase
+        )
 
         // Keep mouse button state in the event so that scrolling while holding a button
         // does not appear as a button release to the target device.
-        var mouseEvent: UInt8 = 0x00
-        let pressedButtons = NSEvent.pressedMouseButtons
-        if (pressedButtons & (1 << 0)) != 0 {
-            mouseEvent |= 0x01 // left button
-        }
-        if (pressedButtons & (1 << 1)) != 0 {
-            mouseEvent |= 0x02 // right button
-        }
-        if (pressedButtons & (1 << 2)) != 0 {
-            mouseEvent |= 0x04 // middle/other button
-        }
+        let mouseEvent = MouseButtonMapper.mask(fromPressedMouseButtons: NSEvent.pressedMouseButtons)
+            & MouseButtonMapper.supportedButtonMask
 
-        handleMouseMovement(with: event, mouseEvent: mouseEvent, wheelMovement: wheelMovement)
+        handleMouseMovement(with: event, mouseEvent: mouseEvent, wheelMovement: wheelMovement, horizontalPan: horizontalPan)
+    }
+
+    /// Current button bitmap for an AppKit mouse event. `pressed` forces the
+    /// event's own button bit on (down / drag) or off (up); other held buttons
+    /// are read from `NSEvent.pressedMouseButtons` so combined presses survive.
+    private func buttonMask(from event: NSEvent, pressed: Bool) -> UInt8 {
+        var mask = MouseButtonMapper.mask(fromPressedMouseButtons: NSEvent.pressedMouseButtons)
+        if let bit = MouseButtonMapper.bit(forButtonNumber: event.buttonNumber) {
+            if pressed {
+                mask |= bit
+            } else {
+                mask &= ~bit
+            }
+        }
+        return mask & MouseButtonMapper.supportedButtonMask
+    }
+
+    /// True when the event's button is known and supported by the connected firmware.
+    private func isButtonSupported(_ event: NSEvent) -> Bool {
+        guard let bit = MouseButtonMapper.bit(forButtonNumber: event.buttonNumber) else { return false }
+        return (bit & ~MouseButtonMapper.supportedButtonMask) == 0
     }
 
 
@@ -449,7 +496,7 @@ class PlayerView: NSView, NSWindowDelegate {
         self.window?.makeFirstResponder(self)
     }
 
-    private func handleMouseMovement(with event: NSEvent, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00) {
+    private func handleMouseMovement(with event: NSEvent, mouseEvent: UInt8 = 0x00, wheelMovement: Int = 0x00, horizontalPan: Int = 0) {
         if !AppStatus.isControlChipsetReady {
             return
         }
@@ -486,6 +533,7 @@ class PlayerView: NSView, NSWindowDelegate {
             hostManager.handleRelativeMouseAction(dx: deltaX, dy: deltaY, 
                                                        mouseEvent: mouseEvent, 
                                                        wheelMovement: wheelMovement, 
+                                                       horizontalPan: horizontalPan,
                                                        dragged: isDragging)
         } else {
             if AppStatus.isMouseInView {
@@ -498,7 +546,8 @@ class PlayerView: NSView, NSWindowDelegate {
                     x: Int(mouseX),
                     y: Int(mouseY),
                     mouseEvent: mouseEvent,
-                    wheelMovement: wheelMovement
+                    wheelMovement: wheelMovement,
+                    horizontalPan: horizontalPan
                 )
             }
         }
